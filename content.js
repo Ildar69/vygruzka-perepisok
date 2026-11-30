@@ -170,18 +170,53 @@
     pick = null;
   }
 
+  // Прямоугольник открытого меню мессенджера: пункты WhatsApp (role=menuitem) или меню Telegram.
+  function nativeMenuRect() {
+    const items = [...document.querySelectorAll('[role="menuitem"], .btn-menu.contextmenu .btn-menu-item, #bubble-contextmenu .btn-menu-item')]
+      .filter((n) => !(root && root.contains(n)))
+      .map((n) => n.getBoundingClientRect())
+      .filter((r) => r.width > 0 && r.height > 0);
+    if (!items.length) return null;
+    return {
+      left: Math.min(...items.map((r) => r.left)),
+      right: Math.max(...items.map((r) => r.right)),
+      top: Math.min(...items.map((r) => r.top)),
+    };
+  }
+
+  const PICK_W = 220;
+
+  function placePick(x, y) {
+    if (!pick) return;
+    const m = nativeMenuRect();
+    let left;
+    let top;
+    if (m) {
+      // Сбоку от меню, чтобы не закрывать его пункты ("Удалить" и др.).
+      left = m.left - PICK_W - 8 >= 8 ? m.left - PICK_W - 8 : Math.min(m.right + 8, innerWidth - PICK_W - 8);
+      top = Math.max(8, m.top);
+    } else {
+      // Меню ещё нет: левее курсора, меню открывается вправо от него.
+      left = x - PICK_W - 12 >= 8 ? x - PICK_W - 12 : Math.min(x + 12, innerWidth - PICK_W - 8);
+      top = Math.max(8, Math.min(y - 19, innerHeight - 50));
+    }
+    pick.style.left = `${left}px`;
+    pick.style.top = `${top}px`;
+  }
+
   function showMenuBtn(x, y, onPick) {
     hideMenuBtn();
     ensureUi();
     pick = el('button', 'pick');
     pick.append(icon('download'), el('span', '', 'Скачать отсюда вниз'));
-    pick.style.left = `${Math.max(8, Math.min(x, innerWidth - 210))}px`;
-    pick.style.top = `${y > 56 ? y - 48 : y + 12}px`;
+    placePick(x, y);
     onPress(pick, () => {
       hideMenuBtn();
       onPick();
     });
     root.appendChild(pick);
+    // Меню мессенджера появляется чуть позже - переставить кнопку, когда оно отрисуется.
+    for (const ms of [60, 180, 400]) setTimeout(() => placePick(x, y), ms);
   }
 
   const view = {};
@@ -423,7 +458,9 @@
     for (const n of node.childNodes) {
       if (n.nodeType === 3) out += n.nodeValue;
       else if (n.nodeType === 1) {
-        if (n.tagName === 'IMG') out += n.alt || '';
+        const tag = n.tagName.toUpperCase();
+        if (tag === 'SVG' || tag === 'TITLE' || tag === 'STYLE' || tag === 'SCRIPT') continue;
+        if (tag === 'IMG') out += n.alt || '';
         else if (n.tagName === 'BR') out += '\n';
         else out += textOf(n);
       }
@@ -513,7 +550,68 @@
     return msg;
   }
 
+  function waAuthorByPosition(el, chatTitle) {
+    const mainBox = document.querySelector('#main').getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    return r.x + r.width / 2 > mainBox.x + mainBox.width / 2 ? 'Я' : chatTitle;
+  }
+
   // Клик мимо закрывает меню. Клавиша Esc, отправленная скриптом, его не закрывает.
+  // Длинное сообщение свёрнуто под "Читать далее": раскрыть, иначе текст обрезан.
+  async function waExpandReadMore(el) {
+    const more = [...el.querySelectorAll('[role="button"], span, div')].find(
+      (n) => n.children.length === 0 && /^(read more|читать далее|толығырақ оқу|толығырақ)$/i.test((n.textContent || '').trim()),
+    );
+    if (!more) return;
+    press(more);
+    await sleep(150);
+  }
+
+  // Альбом: несколько фото или видео в одном сообщении. Каждый открывается в просмотре,
+  // файл берётся кнопкой "Скачать" просмотрщика тем же перехватом, что и из меню.
+  function waAlbumTiles(el) {
+    const tiles = [...el.querySelectorAll('[role="button"]')].filter((b) => b.querySelector('img[src^="blob:"], img[src^="data:"], [data-icon*="video"], [data-icon*="play"]'));
+    return tiles.length >= 2 ? tiles : [];
+  }
+
+  async function waFetchAlbum(tiles) {
+    const files = [];
+    let failed = 0;
+    for (const tile of tiles) {
+      tile.scrollIntoView({ block: 'center' });
+      await sleep(120);
+      press(tile);
+      const dl = await waitFor(() => document.querySelector('[data-icon="download"], [aria-label="Download" i], [aria-label="Скачать" i], [title="Download" i], [title="Скачать" i]'), 4000);
+      if (!dl) {
+        failed++;
+        await waCloseViewer();
+        continue;
+      }
+      const got = await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          catchDownload = null;
+          resolve(null);
+        }, 180000);
+        catchDownload = (href, name) => {
+          catchDownload = null;
+          clearTimeout(timer);
+          fetch(href).then((res) => res.blob()).then((blob) => resolve({ blob, name })).catch(() => resolve(null));
+        };
+        press(dl.closest('[role="button"], button') || dl);
+      });
+      if (got) files.push(got);
+      else failed++;
+      await waCloseViewer();
+    }
+    return { files, failed };
+  }
+
+  async function waCloseViewer() {
+    const close = document.querySelector('[data-icon="x-viewer"], [data-icon="x"], [aria-label="Close" i], [aria-label="Закрыть" i]');
+    if (close) press(close.closest('[role="button"], button') || close);
+    await sleep(250);
+  }
+
   async function waCloseMenu() {
     const r = document.querySelector('#main header').getBoundingClientRect();
     const x = r.x + r.width - 260;
@@ -589,9 +687,26 @@
       for (const el of fresh) {
         if (stopAsked) break;
         seen.add(el.getAttribute('data-id'));
+        await waExpandReadMore(el);
         const msg = waReadMessage(el, title);
         const box = el.querySelector('[data-testid="msg-container"]');
-        if (!box) {
+        const album = waAlbumTiles(el);
+        if (album.length) {
+          report({ status: `Скачиваю альбом: ${album.length}...`, messages: messages.length, files: mediaFiles.length });
+          const res = await waFetchAlbum(album);
+          for (const f of res.files) {
+            const path = mediaPath(mediaFiles.length + 1, f.name);
+            mediaFiles.push({ name: path, blob: f.blob });
+            msg.files.push({ path });
+          }
+          if (res.failed) msg.failed.push({ name: `альбом: ${res.failed} из ${album.length}`, why: 'не открылся просмотр или нет кнопки "Скачать"' });
+          if (box) msg.text = msg.text || '';
+          else {
+            msg.text = msg.text && !/^ic-/.test(msg.text) ? msg.text : '';
+            if (!msg.author || msg.author === 'служебное') msg.author = waAuthorByPosition(el, title);
+          }
+          if (!msg.text && msg.files.length === 0 && !msg.failed.length) msg.text = '[альбом]';
+        } else if (!box) {
           const sys = textOf(el).trim();
           if (!sys) continue;
           msg.author = 'служебное';
@@ -620,7 +735,12 @@
       }
       const atEnd = !scroller || scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
       idle = !fresh.length && atEnd ? idle + 1 : 0;
-      if (idle >= 3) break;
+      if (atEnd && scroller) {
+        // Последние сообщения подгружаются с задержкой: прижаться к низу и подождать.
+        scroller.scrollTop = scroller.scrollHeight;
+        await sleep(500);
+      }
+      if (idle >= 6) break;
       if (scroller) {
         if (fresh.length && last && last.isConnected) last.scrollIntoView({ block: 'start' });
         else scroller.scrollTop += scroller.clientHeight * 0.8;

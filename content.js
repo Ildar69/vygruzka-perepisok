@@ -21,7 +21,7 @@
   const EMOJI_ANY = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
   const EMOJI_ONLY = /^[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}‍️⃣\s]+$/u;
   let startedAt = 0; // момент нажатия кнопки "Скачать отсюда вниз"
-  const runStats = { noNames: 0, stuck: false }; // реакции WhatsApp, у которых не вышло узнать, кто поставил
+  const runStats = { noNames: 0, stuck: false, gaps: 0 }; // реакции WhatsApp, у которых не вышло узнать, кто поставил
 
   // ---------- Перехват скачивания в WhatsApp ----------
 
@@ -408,6 +408,7 @@
     const lines = [`# ${title}`, '',
       `Источник: ${source}. Выгружено ${fmtDate(now)} ${fmtTime(now)}.`,
       `Сообщений: ${messages.length}, файлов: ${fileCount}, не скачалось: ${failed}. Выгружено за ${took}.`];
+    if (runStats.gaps) lines.push(`ВНИМАНИЕ: в переписке ${plural(runStats.gaps, 'пропуск', 'пропуска', 'пропусков')}, помечены строкой "ПРОПУСК". Эти участки выгрузи ещё раз.`);
     if (runStats.noNames) lines.push(`Реакции без имён: ${plural(runStats.noNames, 'сообщение', 'сообщения', 'сообщений')} (WhatsApp не показал, кто поставил), у них только значки и числа.`);
     lines.push(stopped ? 'Выгрузка остановлена вручную: это не вся переписка до конца чата.' : 'От выбранного сообщения до конца чата.', '');
     let day = null;
@@ -729,7 +730,8 @@
   const graphemes = (s) => (typeof Intl !== 'undefined' && Intl.Segmenter
     ? [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s)].map((x) => x.segment)
     : [...s]);
-  const noVs = (s) => s.replace(/️/g, '');
+  // Сравнение эмодзи: без варианта начертания и без оттенка кожи (в значке 🙏, в строке окна 🙏🏼).
+  const noVs = (s) => s.replace(/[\ufe0f\u{1F3FB}-\u{1F3FF}]/gu, '');
 
   // Значок реакции: кнопка под сообщением, в которой только эмодзи и, возможно, число.
   function waFindReactionPill(el) {
@@ -752,7 +754,7 @@
       if (e && EMOJI_ANY.test(e) && !emojis.some((x) => noVs(x) === noVs(e))) emojis.push(e);
     }
     if (!emojis.length) return null;
-    return { emojis, total: num ? +num[1] : emojis.length };
+    return { emojis, total: num ? +num[1] : emojis.length, counted: !!num };
   }
 
   // Видимый текст окна по порядку: текстовые узлы и alt у картинок-эмодзи.
@@ -798,18 +800,78 @@
     return rows;
   }
 
-  // Сверка с значком: число строк и набор эмодзи должны совпасть. Иначе null.
+  // Строки окна лучше всего читаются по подписи (aria-label), она не зависит от вёрстки:
+  //   "Анна reacted with 👍"                            - обычный контакт
+  //   "You reacted with 🙏🏼 Click to remove"            - своя реакция
+  //   "Maybe Имя, +7 700 000 00 00 reacted with 🙏"      - человек не из контактов
+  // Подписи на других языках в окне пока не найдены; когда найдутся, их добавить в WA_REACT_LABELS.
+  const WA_REACT_LABELS = [/^(.+?)\s+reacted with\s+(.+?)(?:\s+(?:Click|Tap)\s+to\s+remove)?\s*$/i];
+  const WA_YOU = /^(?:You|Вы|Сіз)$/i;
+
+  function waParseReactLabel(label) {
+    let m = null;
+    for (const re of WA_REACT_LABELS) {
+      m = re.exec((label || '').trim());
+      if (m) break;
+    }
+    if (!m) return null;
+    const emoji = m[2].replace(/\s+/g, '');
+    if (!EMOJI_ANY.test(emoji)) return null;
+    const who = m[1].trim();
+    if (WA_YOU.test(who)) return { name: 'Я', emoji };
+    const maybe = /^Maybe\s+(.+)$/i.exec(who);
+    if (!maybe) return { name: who, emoji };
+    // "Maybe Имя, +7 700 000 00 00": WhatsApp не уверен, кто это; имя из подписи в архиве подставляется потом.
+    const pn = /^(.*?),\s*(\+?\d[\d\s()\-]{4,})$/.exec(maybe[1].trim());
+    const info = pn ? { name: pn[1].trim(), number: pn[2].trim() } : { name: maybe[1].trim(), number: null };
+    return { name: info.number ? `${info.name} (${info.number})` : info.name, emoji, maybe: info };
+  }
+
+  // Строки окна по подписям; вложенные друг в друга (подпись и у строки, и у её части) считаются одной.
+  function waLabelRows() {
+    const found = [];
+    for (const n of document.body.querySelectorAll('[aria-label]')) {
+      if (n.closest('#main [data-id]')) continue;
+      const r = waParseReactLabel(n.getAttribute('aria-label'));
+      if (r) found.push({ n, ...r });
+    }
+    return found.filter((a) => !found.some((b) => b !== a && b.n.contains(a.n)));
+  }
+
+  // Подписи "Maybe ...": человек, который не вписан в контакты. В архиве он подписан как автор своих
+  // сообщений (номером или именем); находим его там по номеру или по имени. Не нашли - имя и номер.
+  function waResolveMaybe(messages) {
+    const authors = [...new Set(messages.map((m) => m.author).filter((a) => a && a !== 'Я' && a !== 'служебное' && a !== 'выгрузка'))];
+    const digits = (x) => String(x || '').replace(/\D/g, '');
+    const plain = (x) => String(x || '').replace(/^[~\s]+/, '').trim().toLowerCase();
+    for (const m of messages) {
+      if (!m.reactions) continue;
+      for (const g of m.reactions.groups) {
+        for (const p of g.people) {
+          if (!p.maybe) continue;
+          const d = digits(p.maybe.number);
+          const hit = authors.find((a) => (d.length >= 6 && digits(a) === d) || (plain(a) && plain(a) === plain(p.maybe.name)));
+          if (hit) p.name = hit;
+          delete p.maybe;
+        }
+      }
+    }
+  }
+
+  // Сверка со значком: набор эмодзи должен совпасть, а если на значке есть число - то и число строк.
   function waRowsToReactions(rows, info) {
-    if (rows.length !== info.total) return null;
+    if (!rows.length || (info.counted && rows.length !== info.total)) return null;
     const groups = info.emojis.map((e) => ({ emoji: e, people: [], count: 0 }));
     for (const r of rows) {
       const g = groups.find((x) => noVs(x.emoji) === noVs(r.emoji));
       if (!g) return null;
-      g.people.push({ name: r.name });
+      const person = { name: r.name };
+      if (r.maybe) person.maybe = r.maybe;
+      g.people.push(person);
       g.count++;
     }
     const used = groups.filter((g) => g.count);
-    return used.length ? { groups: used, total: info.total } : null;
+    return used.length ? { groups: used, total: rows.length } : null;
   }
 
   // Только значки: одна эмодзи - число рядом, несколько - общее число.
@@ -819,7 +881,7 @@
   }
 
   // Новые элементы страницы (окно реакций) - верхние в своём дереве. Список сообщений не считается:
-  // при прокрутке он сам дорисовывает строки. Из остальных берутся те, где есть эмодзи значка:
+  // при прокрутке он сам дорисовывает строки. С info берутся те, где есть эмодзи значка:
   // так не попадают чужие обновления страницы (список чатов, статус в шапке).
   function waNewRoots(before, scroller, info) {
     const fresh = new Set();
@@ -831,8 +893,9 @@
     return tops.filter((n) => waTokens([n]).some((t) => info.emojis.some((e) => noVs(e) === noVs(t))));
   }
 
-  async function waCloseReactions(roots) {
-    const gone = () => roots.every((r) => !r.isConnected);
+  // Строки окна НЕ нажимаем: нажатие на свою строку удаляет реакцию.
+  async function waCloseReactions(roots, byLabels) {
+    const gone = () => roots.every((r) => !r.isConnected) && (!byLabels || !waLabelRows().length);
     const attempts = [
       () => {
         for (const r of roots) {
@@ -864,7 +927,7 @@
     return gone();
   }
 
-  async function waReadReactions(el) {
+  async function waReadReactionsOnce(el) {
     const pill = waFindReactionPill(el);
     if (!pill) return null;
     const info = waParsePill(textOf(pill));
@@ -880,15 +943,20 @@
     const scroller = waFindScroller(el);
     const before = new Set(document.body.querySelectorAll('*'));
     press(pill);
-    let roots = await waitFor(() => {
-      const r = waNewRoots(before, scroller, info);
-      return r.length ? r : null;
-    }, 1500);
-    if (!roots) {
+    // Окно нашлось, когда появились строки с подписью "reacted with" или новые элементы с эмодзи значка.
+    const look = () => {
+      const rows = waLabelRows();
+      const roots = rows.length
+        ? waNewRoots(before, scroller, null).filter((r) => rows.some((x) => r.contains(x.n)))
+        : waNewRoots(before, scroller, info);
+      return rows.length || roots.length ? { rows, roots } : null;
+    };
+    let found = await waitFor(look, 1500);
+    if (!found) {
       // Окно могло открыться, но без наших эмодзи (долго грузится, другая разметка): окно с role="dialog"
       // закрываем, чтобы оно не осталось поверх чата и не мешало следующим сообщениям.
       const stray = waNewRoots(before, scroller, null).filter((n) => n.matches('[role="dialog"]') || n.querySelector('[role="dialog"]'));
-      if (stray.length && !(await waCloseReactions(stray))) {
+      if (stray.length && !(await waCloseReactions(stray, false))) {
         waReactionsOff = true;
         runStats.stuck = true;
       }
@@ -898,11 +966,18 @@
       return waPillOnly(info);
     }
     await sleep(350); // список людей подгружается чуть позже самого окна
-    roots = waNewRoots(before, scroller, info).concat(roots).filter((r, i, a) => a.indexOf(r) === i);
-    const tokens = waTokens(roots);
-    const rx = waRowsToReactions(waParseRows(tokens), info);
+    const again = look();
+    if (again) found = { rows: again.rows, roots: [...new Set([...again.roots, ...found.roots])] };
+    const byLabels = found.rows.length > 0;
+    const roots = found.roots.length ? found.roots : waNewRoots(before, scroller, null);
+    let rx = byLabels ? waRowsToReactions(found.rows, info) : null;
+    let tokens = null;
+    if (!rx) {
+      tokens = waTokens(roots);
+      rx = waRowsToReactions(waParseRows(tokens), info);
+    }
 
-    const closed = await waCloseReactions(roots);
+    const closed = await waCloseReactions(roots, byLabels);
     if (!closed) {
       waReactionsOff = true;
       runStats.stuck = true;
@@ -911,11 +986,49 @@
       waReactionsBad = 0;
       return rx;
     }
-    console.warn('[Выгрузка переписки] окно реакций не разобрано: число строк или эмодзи не сошлись со значком', info, tokens);
+    console.warn('[Выгрузка переписки] окно реакций не разобрано: строки или эмодзи не сошлись со значком', info, found.rows.map((x) => x.n.getAttribute('aria-label')), tokens);
     waReactionsBad++;
     if (waReactionsBad >= 3) waReactionsOff = true;
     runStats.noNames++;
     return waPillOnly(info);
+  }
+
+  // После окна WhatsApp может сдвинуть список (прыжок вниз): ставим сообщение обратно на место.
+  async function waReadReactions(el) {
+    const rx = await waReadReactionsOnce(el);
+    if (rx && el.isConnected) {
+      el.scrollIntoView({ block: 'center' });
+      await sleep(80);
+    }
+    return rx;
+  }
+
+  // Найти в странице одно из последних прочитанных сообщений (ids - от самого свежего). После нажатий
+  // список может уехать (прыжок вниз, WhatsApp выгружает дальние строки), а выгрузка идёт по порядку:
+  // потеряв своё место, она молча пропустила бы всё между старым местом и новым. Поэтому место
+  // ищем: сначала вверх, потом вниз. Возвращает найденный id или null.
+  async function waRelocate(main, scroller, ids) {
+    const find = () => {
+      const present = new Set([...main.querySelectorAll('[data-id]')].map((x) => x.getAttribute('data-id')));
+      return ids.find((id) => present.has(id)) || null;
+    };
+    let hit = find();
+    if (hit || !scroller) return hit;
+    for (const dir of [-1, 1]) {
+      let stuckAt = 0;
+      for (let i = 0; i < 60 && !stopAsked; i++) {
+        const pos = scroller.scrollTop;
+        scroller.scrollTop = pos + dir * scroller.clientHeight * 0.8;
+        await sleep(450);
+        if ((hit = find())) return hit;
+        if (Math.abs(scroller.scrollTop - pos) < 2) {
+          await sleep(700); // у края WhatsApp подгружает ещё сообщения
+          if ((hit = find())) return hit;
+          if (++stuckAt >= 3) break;
+        } else stuckAt = 0;
+      }
+    }
+    return null;
   }
 
   async function runWhatsApp(startEl) {
@@ -931,14 +1044,47 @@
     const mediaFiles = [];
     let idle = 0;
     let last = null;
+    let lastId = null;
+    const trail = []; // id прочитанных сообщений по порядку
+    const list = () => [...main.querySelectorAll('[data-id]')].filter((x) => !x.parentElement.closest('[data-id]'));
 
     while (!stopAsked) {
-      const els = [...main.querySelectorAll('[data-id]')].filter((x) => !x.parentElement.closest('[data-id]'));
-      const startIdx = els.findIndex((x) => x.getAttribute('data-id') === startId);
-      const fresh = (startIdx >= 0 ? els.slice(startIdx) : els).filter((x) => !seen.has(x.getAttribute('data-id')));
+      let els = list();
+      let fresh;
+      if (lastId === null) {
+        const startIdx = els.findIndex((x) => x.getAttribute('data-id') === startId);
+        fresh = (startIdx >= 0 ? els.slice(startIdx) : els).filter((x) => !seen.has(x.getAttribute('data-id')));
+      } else {
+        // Идём строго после последнего прочитанного сообщения. Его нет на странице - место потеряно: ищем.
+        let idx = els.findIndex((x) => x.getAttribute('data-id') === lastId);
+        if (idx < 0) {
+          report({ status: 'Страница сдвинулась, ищу место...', messages: messages.length, files: mediaFiles.length });
+          // Последнее сообщение могло исчезнуть (удалено): годится любое из последних прочитанных,
+          // всё прочитанное при этом пропускается.
+          const found = await waRelocate(main, scroller, trail.slice(-8).reverse());
+          els = list();
+          if (found) {
+            lastId = found;
+            idx = els.findIndex((x) => x.getAttribute('data-id') === lastId);
+          }
+        }
+        if (idx >= 0) {
+          fresh = els.slice(idx + 1).filter((x) => !seen.has(x.getAttribute('data-id')));
+        } else {
+          // Не нашли: берём то, что на странице, но пропуск записываем, чтобы он был виден в архиве.
+          runStats.gaps++;
+          messages.push({ date: null, time: null, author: 'выгрузка', reply: null, forwarded: false, files: [], failed: [],
+            text: '[ПРОПУСК: после этого места часть сообщений не прочиталась, страница сместилась и вернуться не удалось. Выгрузи этот участок ещё раз]' });
+          fresh = els.filter((x) => !seen.has(x.getAttribute('data-id')));
+          lastId = null; // старое место потеряно, дальше ориентируемся по тому, что прочитано
+        }
+      }
       for (const el of fresh) {
         if (stopAsked) break;
+        if (!el.isConnected) break; // страница сдвинулась: список строим заново, ничего не пропуская
         seen.add(el.getAttribute('data-id'));
+        lastId = el.getAttribute('data-id');
+        trail.push(lastId);
         await waExpandReadMore(el);
         const msg = waReadMessage(el, title);
         const box = el.querySelector('[data-testid="msg-container"]');
@@ -1008,6 +1154,7 @@
     let next = null;
     for (let i = messages.length - 1; i >= 0; i--) { if (messages[i].date) next = messages[i].date; else messages[i].date = next; }
 
+    waResolveMaybe(messages);
     return saveArchive(title, 'WhatsApp', 'whatsapp', messages, mediaFiles, stopAsked);
   }
 
@@ -1254,6 +1401,7 @@
     startedAt = performance.now();
     runStats.noNames = 0;
     runStats.stuck = false;
+    runStats.gaps = 0;
     waReactionsOff = false;
     waReactionsBad = 0;
     showProgress();
@@ -1263,7 +1411,8 @@
       const stopped = r.stopped ? 'Остановлено вручную: сохранено не до конца чата' : '';
       const reactions = runStats.noNames ? `Реакции без имён: ${plural(runStats.noNames, 'сообщение', 'сообщения', 'сообщений')}, отмечено в переписке` : '';
       const stuck = runStats.stuck ? 'Окно реакций WhatsApp не закрылось, закрой его вручную' : '';
-      showResult('ok', 'Готово, архив в Загрузках', statsText(r.messages, r.files), r.fname, [stopped, failed, reactions, stuck].filter(Boolean).join('. '), r.took);
+      const gaps = runStats.gaps ? `ВНИМАНИЕ: ${plural(runStats.gaps, 'пропуск', 'пропуска', 'пропусков')} в переписке (строка "ПРОПУСК"), выгрузи этот участок ещё раз` : '';
+      showResult('ok', 'Готово, архив в Загрузках', statsText(r.messages, r.files), r.fname, [gaps, stopped, failed, reactions, stuck].filter(Boolean).join('. '), r.took);
     } catch (e) {
       console.error('[Выгрузка переписки]', e);
       showResult('bad', 'Не получилось', e.message || String(e));

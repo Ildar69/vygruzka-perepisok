@@ -10,6 +10,18 @@
   const fmtDate = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
   const fmtTime = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   const safeName = (s) => (s || '').replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'чат';
+  // Секунды, от минуты - "1 мин 12 с". Меньше секунды округляется вверх: "0 с" в шапке читается как ошибка.
+  const fmtDuration = (ms) => {
+    const s = Math.max(1, Math.round(ms / 1000));
+    if (s < 60) return `${s} с`;
+    return s % 60 ? `${Math.floor(s / 60)} мин ${s % 60} с` : `${Math.floor(s / 60)} мин`;
+  };
+
+  // Что считается эмодзи в реакции, и что приходит с выгрузки для шапки и карточки.
+  const EMOJI_ANY = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+  const EMOJI_ONLY = /^[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}‍️⃣\s]+$/u;
+  let startedAt = 0; // момент нажатия кнопки "Скачать отсюда вниз"
+  const runStats = { noNames: 0, stuck: false }; // реакции WhatsApp, у которых не вышло узнать, кто поставил
 
   // ---------- Перехват скачивания в WhatsApp ----------
 
@@ -102,6 +114,7 @@
     .stop:hover { background: var(--hover); }
     .stop:disabled { color: var(--muted); background: none; cursor: default; }
 
+    .took { margin-top: 10px; color: var(--muted); font-size: 12.5px; }
     .file { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: var(--hover); font-size: 12.5px; word-break: break-word; }
     .note { margin-top: 8px; color: var(--warn); font-size: 12.5px; }
 
@@ -270,7 +283,7 @@
     }
   }
 
-  function showResult(kind, title, status, fileName, note) {
+  function showResult(kind, title, status, fileName, note, took) {
     const c = showCard();
     const head = el('div', 'head');
     const badge = el('div', 'badge');
@@ -288,6 +301,7 @@
     onPress(x, close);
     head.append(badge, names, x);
     c.appendChild(head);
+    if (took) c.appendChild(el('div', 'took', `Выгружено за ${took}`));
     if (fileName) c.appendChild(el('div', 'file', fileName));
     if (note) c.appendChild(el('div', 'note', note));
     root.appendChild(c);
@@ -325,10 +339,9 @@
     const central = [];
     let offset = 0;
     for (let i = 0; i < files.length; i++) {
-      report({ status: `Собираю архив: ${i + 1} из ${files.length}`, frac: (i + 1) / files.length });
       const { name, blob } = files[i];
       const nameBytes = enc.encode(name);
-      const crc = await crc32(blob);
+      const crc = files[i].crc !== undefined ? files[i].crc : await crc32(blob);
       const head = new DataView(new ArrayBuffer(30));
       head.setUint32(0, 0x04034b50, true);
       head.setUint16(4, 20, true);
@@ -372,13 +385,31 @@
   // ---------- Сборка результата ----------
 
   // Сообщение: { date: '05.11.2026', time: '17:11', author, reply, forwarded, text, files: [{ path, name }], failed: [{ name, why }] }
-  function buildMarkdown(title, source, messages, fileCount, stopped) {
+  // Сообщение может нести reactions: { groups: [{ emoji, people: [{ name, time }], count }], total }.
+  // count: сколько всего поставили эту реакцию; null - по отдельной реакции число не известно, есть только общее.
+  function reactionsLine(rx) {
+    if (!rx || !rx.groups.length) return '';
+    if (rx.groups.some((g) => g.count === null)) {
+      return `Реакции: ${rx.groups.map((g) => g.emoji).join(', ')} (всего ${rx.total})`;
+    }
+    const parts = rx.groups.map((g) => {
+      const names = g.people.map((p) => (p.time ? `${p.name} (${p.time})` : p.name));
+      const rest = g.count - g.people.length;
+      if (!names.length) return `${g.emoji} ${g.count}`;
+      if (rest > 0) names.push(`ещё ${rest}`);
+      return `${g.emoji} ${names.join(', ')}`;
+    });
+    return `Реакции: ${parts.join('; ')}`;
+  }
+
+  function buildMarkdown(title, source, messages, fileCount, stopped, took) {
     const failed = messages.reduce((s, m) => s + m.failed.length, 0);
     const now = new Date();
     const lines = [`# ${title}`, '',
       `Источник: ${source}. Выгружено ${fmtDate(now)} ${fmtTime(now)}.`,
-      `Сообщений: ${messages.length}, файлов: ${fileCount}, не скачалось: ${failed}.`,
-      stopped ? 'Выгрузка остановлена вручную: это не вся переписка до конца чата.' : 'От выбранного сообщения до конца чата.', ''];
+      `Сообщений: ${messages.length}, файлов: ${fileCount}, не скачалось: ${failed}. Выгружено за ${took}.`];
+    if (runStats.noNames) lines.push(`Реакции без имён: ${plural(runStats.noNames, 'сообщение', 'сообщения', 'сообщений')} (WhatsApp не показал, кто поставил), у них только значки и числа.`);
+    lines.push(stopped ? 'Выгрузка остановлена вручную: это не вся переписка до конца чата.' : 'От выбранного сообщения до конца чата.', '');
     let day = null;
     for (const m of messages) {
       if (m.date && m.date !== day) {
@@ -391,16 +422,27 @@
       if (m.text) lines.push(m.text);
       for (const f of m.files) lines.push(`Файл: ${f.path}`);
       for (const f of m.failed) lines.push(`Файл не скачался: ${f.name}, ${f.why}`);
+      const rx = reactionsLine(m.reactions);
+      if (rx) lines.push(rx);
       lines.push('');
     }
     return lines.join('\n');
   }
 
   async function saveArchive(title, source, sourceTag, messages, mediaFiles, stopped) {
-    const md = buildMarkdown(title, source, messages, mediaFiles.length, stopped);
-    const files = [{ name: 'переписка.md', blob: new Blob([md], { type: 'text/markdown' }) }, ...mediaFiles];
-    const total = files.reduce((s, f) => s + f.blob.size, 0);
+    const total = mediaFiles.reduce((s, f) => s + f.blob.size, 0);
     if (total >= 4e9) throw new Error('больше 4 ГБ не помещается в один архив, выбери сообщение пониже');
+    // Контрольные суммы файлов - самая долгая часть сборки. Считаем их до шапки,
+    // чтобы время в шапке и на карточке было до самого конца, а не до начала сборки.
+    for (let i = 0; i < mediaFiles.length; i++) {
+      report({ status: `Собираю архив: ${i + 1} из ${mediaFiles.length}`, frac: (i + 1) / mediaFiles.length });
+      mediaFiles[i].crc = await crc32(mediaFiles[i].blob);
+    }
+    const took = fmtDuration(performance.now() - startedAt);
+    const md = buildMarkdown(title, source, messages, mediaFiles.length, stopped, took);
+    const mdFile = { name: 'переписка.md', blob: new Blob([md], { type: 'text/markdown' }) };
+    mdFile.crc = await crc32(mdFile.blob);
+    const files = [mdFile, ...mediaFiles];
     const zip = await makeZip(files);
     const now = new Date();
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}-${pad(now.getMinutes())}`;
@@ -414,7 +456,7 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 120000);
-    return { fname, messages: messages.length, files: mediaFiles.length, failed: messages.reduce((n, m) => n + m.failed.length, 0), stopped };
+    return { fname, messages: messages.length, files: mediaFiles.length, failed: messages.reduce((n, m) => n + m.failed.length, 0), stopped, took };
   }
 
   function mediaPath(n, name) {
@@ -666,6 +708,216 @@
     });
   }
 
+  // ---------- Реакции WhatsApp ----------
+  // Под сообщением у реакции есть значок (одна или несколько эмодзи и общее число). Кто поставил,
+  // видно только в окне, которое открывает нажатие на значок. Окно читаем как текст по порядку:
+  // вкладки ("Все 3", "👍 2"), потом строки "имя, [подсказка], эмодзи". Разметка WhatsApp часто
+  // меняется, поэтому ничего не берём по названиям классов, а результат сверяем со значком:
+  // число строк должно совпасть с числом на значке, эмодзи - с эмодзи значка. Не сошлось - в архив
+  // идут только значки и число, а в шапке отмечено, у скольких сообщений так вышло.
+
+  const WA_PILL_SKIP = '.selectable-text, .quoted-mention, [data-testid="msg-meta"], [data-pre-plain-text], [data-testid="forwarded-header"]';
+  const WA_PILL_CANDIDATES = '[role="button"], button, [data-testid*="reaction" i], [aria-label*="eaction" i], [aria-label*="еакци" i]';
+  const WA_PILL_TEXT = /^[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}‍️⃣\s\d]+$/u;
+  const WA_TAB = /^(?:(?:All|Все|Барлығы)\s*\d*|[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}‍️⃣\s]+\s*\d+)$/iu;
+  const WA_NOISE = /^(?:Reactions|Реакции|Реакциялар|Click to remove|Tap to remove|Нажмите, чтобы удалить|Өшіру үшін басыңыз)/i;
+  const WA_SELF = /^(?:You|Вы|Сіз)$/i;
+
+  let waReactionsOff = false; // окно реакций не открывается или не закрывается: дальше только значки
+  let waReactionsBad = 0; // подряд неудачных разборов
+
+  const graphemes = (s) => (typeof Intl !== 'undefined' && Intl.Segmenter
+    ? [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s)].map((x) => x.segment)
+    : [...s]);
+  const noVs = (s) => s.replace(/️/g, '');
+
+  // Значок реакции: кнопка под сообщением, в которой только эмодзи и, возможно, число.
+  function waFindReactionPill(el) {
+    const cands = [...el.querySelectorAll(WA_PILL_CANDIDATES)].filter((n) => {
+      if (n.closest(WA_PILL_SKIP) || n.querySelector('img[src^="blob:"], video, audio')) return false; // стикеры и превью - не реакции
+      const t = textOf(n).trim();
+      return t && WA_PILL_TEXT.test(t) && EMOJI_ANY.test(t);
+    });
+    const inner = cands.filter((a) => !cands.some((b) => b !== a && a.contains(b)));
+    return inner.length ? inner[inner.length - 1] : null;
+  }
+
+  // "👍" -> одна реакция; "👍❤️ 3" -> две разных, всего три.
+  function waParsePill(text) {
+    const t = text.replace(/\s+/g, ' ').trim();
+    const num = /(\d+)\s*$/.exec(t);
+    const emojis = [];
+    for (const g of graphemes(num ? t.slice(0, num.index) : t)) {
+      const e = g.trim();
+      if (e && EMOJI_ANY.test(e) && !emojis.some((x) => noVs(x) === noVs(e))) emojis.push(e);
+    }
+    if (!emojis.length) return null;
+    return { emojis, total: num ? +num[1] : emojis.length };
+  }
+
+  // Видимый текст окна по порядку: текстовые узлы и alt у картинок-эмодзи.
+  function waTokens(roots) {
+    const out = [];
+    const walk = (n) => {
+      if (n.nodeType === 3) {
+        const t = n.nodeValue.replace(/\s+/g, ' ').trim();
+        if (t) out.push(t);
+      } else if (n.nodeType === 1) {
+        const tag = n.tagName.toUpperCase();
+        if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'TITLE') return;
+        if (tag === 'IMG') {
+          if (n.alt && n.alt.trim()) out.push(n.alt.trim());
+          return;
+        }
+        for (const c of n.childNodes) walk(c);
+      }
+    };
+    roots.forEach(walk);
+    return out;
+  }
+
+  // Строки окна: имя, потом (подсказка), потом эмодзи. Имя - первый текст после прошлой строки.
+  function waParseRows(tokens) {
+    const rows = [];
+    let pending = null;
+    for (const tok of tokens) {
+      if (WA_TAB.test(tok)) {
+        pending = null; // вкладки идут до строк; всё, что набралось выше них, - заголовок окна
+        rows.length = 0;
+      } else if (WA_NOISE.test(tok) || /^\d+$/.test(tok)) {
+        continue; // подсказки, заголовок окна и числа рядом со вкладками ("Все" и "3" лежат отдельными текстами)
+      } else if (EMOJI_ONLY.test(tok) && EMOJI_ANY.test(tok)) {
+        if (pending !== null) {
+          rows.push({ name: WA_SELF.test(pending) ? 'Я' : pending, emoji: tok.replace(/\s+/g, '') });
+          pending = null;
+        }
+      } else if (pending === null) {
+        pending = tok;
+      }
+    }
+    return rows;
+  }
+
+  // Сверка с значком: число строк и набор эмодзи должны совпасть. Иначе null.
+  function waRowsToReactions(rows, info) {
+    if (rows.length !== info.total) return null;
+    const groups = info.emojis.map((e) => ({ emoji: e, people: [], count: 0 }));
+    for (const r of rows) {
+      const g = groups.find((x) => noVs(x.emoji) === noVs(r.emoji));
+      if (!g) return null;
+      g.people.push({ name: r.name });
+      g.count++;
+    }
+    const used = groups.filter((g) => g.count);
+    return used.length ? { groups: used, total: info.total } : null;
+  }
+
+  // Только значки: одна эмодзи - число рядом, несколько - общее число.
+  function waPillOnly(info) {
+    if (info.emojis.length === 1) return { groups: [{ emoji: info.emojis[0], people: [], count: info.total }], total: info.total };
+    return { groups: info.emojis.map((e) => ({ emoji: e, people: [], count: null })), total: info.total };
+  }
+
+  // Новые элементы страницы (окно реакций) - верхние в своём дереве. Список сообщений не считается:
+  // при прокрутке он сам дорисовывает строки. Из остальных берутся те, где есть эмодзи значка:
+  // так не попадают чужие обновления страницы (список чатов, статус в шапке).
+  function waNewRoots(before, scroller, info) {
+    const fresh = new Set();
+    for (const n of document.body.querySelectorAll('*')) {
+      if (!before.has(n) && !(scroller && scroller.contains(n))) fresh.add(n);
+    }
+    const tops = [...fresh].filter((n) => !fresh.has(n.parentElement));
+    if (!info) return tops;
+    return tops.filter((n) => waTokens([n]).some((t) => info.emojis.some((e) => noVs(e) === noVs(t))));
+  }
+
+  async function waCloseReactions(roots) {
+    const gone = () => roots.every((r) => !r.isConnected);
+    const attempts = [
+      () => {
+        for (const r of roots) {
+          const x = r.querySelector('[data-icon="x"], [data-icon="x-viewer"], [aria-label="Close" i], [aria-label="Закрыть" i]');
+          if (x) return press(x.closest('[role="button"], button') || x);
+        }
+      },
+      () => {
+        const t = document.activeElement || document.body;
+        for (const type of ['keydown', 'keyup']) t.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
+      },
+      () => {
+        // Клик мимо окна. Если над шапкой лежит подложка окна - полный клик по ней,
+        // иначе только нажатие, как в waCloseMenu: сама шапка по клику открывает профиль.
+        const r = document.querySelector('#main header').getBoundingClientRect();
+        const x = r.x + r.width - 260;
+        const y = r.y + r.height / 2;
+        const target = document.elementFromPoint(x, y);
+        if (!target) return;
+        if (roots.some((root) => root.contains(target))) press(target);
+        else for (const t of ['pointerdown', 'mousedown']) fire(target, t, x, y);
+      },
+    ];
+    for (const attempt of attempts) {
+      if (gone()) break;
+      attempt();
+      if (await waitFor(gone, 900)) break;
+    }
+    return gone();
+  }
+
+  async function waReadReactions(el) {
+    const pill = waFindReactionPill(el);
+    if (!pill) return null;
+    const info = waParsePill(textOf(pill));
+    if (!info) return null;
+    if (waReactionsOff) {
+      runStats.noNames++;
+      return waPillOnly(info);
+    }
+
+    report({ status: 'Читаю реакции...' });
+    el.scrollIntoView({ block: 'center' });
+    await sleep(100);
+    const scroller = waFindScroller(el);
+    const before = new Set(document.body.querySelectorAll('*'));
+    press(pill);
+    let roots = await waitFor(() => {
+      const r = waNewRoots(before, scroller, info);
+      return r.length ? r : null;
+    }, 1500);
+    if (!roots) {
+      // Окно могло открыться, но без наших эмодзи (долго грузится, другая разметка): окно с role="dialog"
+      // закрываем, чтобы оно не осталось поверх чата и не мешало следующим сообщениям.
+      const stray = waNewRoots(before, scroller, null).filter((n) => n.matches('[role="dialog"]') || n.querySelector('[role="dialog"]'));
+      if (stray.length && !(await waCloseReactions(stray))) {
+        waReactionsOff = true;
+        runStats.stuck = true;
+      }
+      waReactionsBad++;
+      if (waReactionsBad >= 3) waReactionsOff = true;
+      runStats.noNames++;
+      return waPillOnly(info);
+    }
+    await sleep(350); // список людей подгружается чуть позже самого окна
+    roots = waNewRoots(before, scroller, info).concat(roots).filter((r, i, a) => a.indexOf(r) === i);
+    const tokens = waTokens(roots);
+    const rx = waRowsToReactions(waParseRows(tokens), info);
+
+    const closed = await waCloseReactions(roots);
+    if (!closed) {
+      waReactionsOff = true;
+      runStats.stuck = true;
+    }
+    if (rx) {
+      waReactionsBad = 0;
+      return rx;
+    }
+    console.warn('[Выгрузка переписки] окно реакций не разобрано: число строк или эмодзи не сошлись со значком', info, tokens);
+    waReactionsBad++;
+    if (waReactionsBad >= 3) waReactionsOff = true;
+    runStats.noNames++;
+    return waPillOnly(info);
+  }
+
   async function runWhatsApp(startEl) {
     const main = document.querySelector('#main');
     const titleEl = main.querySelector('header span[dir="auto"]');
@@ -729,6 +981,8 @@
             msg.failed.push({ name: 'вложение', why: r.why });
           }
         }
+        const rx = await waReadReactions(el);
+        if (rx) msg.reactions = rx;
         messages.push(msg);
         last = el;
         report({ status: 'Читаю сообщения...', messages: messages.length, files: mediaFiles.length });
@@ -842,6 +1096,92 @@
     }
   }
 
+  // ---------- Реакции Telegram ----------
+  // Всё берётся из самого сообщения, без нажатий: m.reactions.results - какие реакции и сколько,
+  // m.reactions.recent_reactions - кто и когда поставил (Telegram отдаёт её не везде: в больших
+  // группах и каналах списка нет, остаются числа).
+
+  function tgPeerId(p) {
+    if (typeof p === 'number') return p;
+    if (!p) return null;
+    if (p._ === 'peerUser' || (!p._ && p.user_id)) return +p.user_id;
+    if (p._ === 'peerChat' || (!p._ && p.chat_id)) return -p.chat_id;
+    if (p._ === 'peerChannel' || (!p._ && p.channel_id)) return -p.channel_id;
+    return null;
+  }
+
+  function tgSameReaction(a, b) {
+    if (!a || !b || a._ !== b._) return false;
+    if (a._ === 'reactionEmoji') return a.emoticon === b.emoticon;
+    if (a._ === 'reactionCustomEmoji') return String(a.document_id) === String(b.document_id);
+    return true;
+  }
+
+  // Своя (платная) эмодзи Telegram хранится документом; значок берём из его атрибута. Не вышло - метка.
+  async function tgReactionEmoji(R, reaction, cache) {
+    if (!reaction) return null;
+    if (reaction._ === 'reactionEmoji') return reaction.emoticon;
+    if (reaction._ === 'reactionPaid') return '⭐';
+    if (reaction._ !== 'reactionCustomEmoji') return null;
+    const key = String(reaction.document_id);
+    if (cache.has(key)) return cache.get(key);
+    let out = '[своя эмодзи]';
+    for (const manager of ['appEmojiManager', 'appCustomEmojiManager']) {
+      try {
+        const docs = await R[manager].getCustomEmojiDocuments([reaction.document_id]);
+        const doc = Array.isArray(docs) ? docs[0] : docs;
+        const attr = doc && (doc.attributes || []).find((a) => a._ === 'documentAttributeCustomEmoji');
+        if (attr && attr.alt) {
+          out = attr.alt;
+          break;
+        }
+      } catch (e) { /* пробуем следующий менеджер */ }
+    }
+    cache.set(key, out);
+    return out;
+  }
+
+  // Время реакции: только часы и минуты; если реакция поставлена не в день сообщения - с датой, иначе не понять, когда.
+  function tgReactionTime(date, messageDay) {
+    const d = new Date(date * 1000);
+    return fmtDate(d) === messageDay ? fmtTime(d) : `${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${fmtTime(d)}`;
+  }
+
+  async function tgReadReactions(R, m, peerId, names, emojiCache, messageDay) {
+    const rs = m.reactions;
+    if (!rs || !Array.isArray(rs.results) || !rs.results.length) return null;
+    try {
+      const recent = Array.isArray(rs.recent_reactions) ? rs.recent_reactions : [];
+      const myId = window.rootScope.myId;
+      const groups = [];
+      for (const r of rs.results) {
+        const emoji = await tgReactionEmoji(R, r.reaction, emojiCache);
+        if (!emoji) continue;
+        const people = [];
+        const seen = new Set();
+        const add = async (id, date) => {
+          if (id === null || id === undefined || seen.has(id)) return;
+          seen.add(id);
+          const p = { name: await tgName(R, id, names) };
+          if (date) p.time = tgReactionTime(date, messageDay);
+          people.push(p);
+        };
+        for (const x of recent) {
+          if (tgSameReaction(x.reaction, r.reaction)) await add(tgPeerId(x.peer_id), x.date);
+        }
+        // Своя реакция отмечена в самом счётчике, даже когда списка "кто" нет.
+        if ((r.pFlags && r.pFlags.chosen) || r.chosen_order !== undefined) await add(myId, null);
+        // Личный чат: участников двое, значит остаток - собеседник.
+        if (r.count - people.length === 1 && peerId > 0 && peerId !== myId) await add(peerId, null);
+        groups.push({ emoji, people, count: r.count });
+      }
+      return groups.length ? { groups, total: groups.reduce((s, g) => s + g.count, 0) } : null;
+    } catch (e) {
+      console.warn('[Выгрузка переписки] реакции сообщения не прочитались', e);
+      return null;
+    }
+  }
+
   async function runTelegram(startEl) {
     const R = window.rootScope.managers;
     const M = R.appMessagesManager;
@@ -872,6 +1212,7 @@
     mids.reverse();
 
     const names = new Map();
+    const emojiCache = new Map();
     const messages = [];
     const mediaFiles = [];
     for (const mid of mids) {
@@ -897,6 +1238,8 @@
       }
       report({ status: `Сообщение ${messages.length + 1} из ${mids.length}`, messages: messages.length, files: mediaFiles.length, frac: (messages.length + 1) / mids.length });
       await tgFetchMedia(m, msg, mediaFiles);
+      const rx = await tgReadReactions(R, m, peerId, names, emojiCache, msg.date);
+      if (rx) msg.reactions = rx;
       messages.push(msg);
     }
     return saveArchive(title, 'Telegram', 'telegram', messages, mediaFiles, stopAsked);
@@ -908,12 +1251,19 @@
     if (running) return;
     running = true;
     stopAsked = false;
+    startedAt = performance.now();
+    runStats.noNames = 0;
+    runStats.stuck = false;
+    waReactionsOff = false;
+    waReactionsBad = 0;
     showProgress();
     try {
       const r = await run(el);
       const failed = r.failed ? `Не скачалось: ${plural(r.failed, 'файл', 'файла', 'файлов')}, отмечено в переписке` : '';
       const stopped = r.stopped ? 'Остановлено вручную: сохранено не до конца чата' : '';
-      showResult('ok', 'Готово, архив в Загрузках', statsText(r.messages, r.files), r.fname, [stopped, failed].filter(Boolean).join('. '));
+      const reactions = runStats.noNames ? `Реакции без имён: ${plural(runStats.noNames, 'сообщение', 'сообщения', 'сообщений')}, отмечено в переписке` : '';
+      const stuck = runStats.stuck ? 'Окно реакций WhatsApp не закрылось, закрой его вручную' : '';
+      showResult('ok', 'Готово, архив в Загрузках', statsText(r.messages, r.files), r.fname, [stopped, failed, reactions, stuck].filter(Boolean).join('. '), r.took);
     } catch (e) {
       console.error('[Выгрузка переписки]', e);
       showResult('bad', 'Не получилось', e.message || String(e));

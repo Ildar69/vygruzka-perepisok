@@ -511,6 +511,27 @@
     return out;
   }
 
+  // Звонок в WhatsApp: строки карточки звонка, английские - по-русски, прочие как есть.
+  const WA_CALL_WORDS = [
+    [/^Missed voice call$/i, 'Пропущенный голосовой звонок'],
+    [/^Missed video call$/i, 'Пропущенный видеозвонок'],
+    [/^Voice call$/i, 'Голосовой звонок'],
+    [/^Video call$/i, 'Видеозвонок'],
+    [/^Answered on another device$/i, 'принят на другом устройстве'],
+    [/^No answer$/i, 'без ответа'],
+    [/^Tap to call back$/i, ''],
+    [/^Click to call back$/i, ''],
+  ];
+  function waCallText(el) {
+    const card = el.querySelector('[data-testid="call-log-system-message"]');
+    if (!card) return null;
+    const lines = (card.innerText || textOf(card)).split('\n').map((x) => x.trim()).filter(Boolean)
+      .filter((x) => !/^\d{1,2}:\d{2}(\s*[AP]M)?$/i.test(x))
+      .map((x) => { for (const [re, ru] of WA_CALL_WORDS) if (re.test(x)) return ru; return x; })
+      .filter(Boolean);
+    return '[' + (lines.length ? lines.join(', ') : 'Звонок') + ']';
+  }
+
   // "5:11 PM, 11/5/2026" или "17:11, 05.11.2026"
   function waParseStamp(s) {
     const m = /^(\d{1,2}):(\d{2})(?:\s*([AP])\.?M\.?)?,\s*(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})$/i.exec(s.trim());
@@ -1116,6 +1137,8 @@
           if (!sys) continue;
           msg.author = 'служебное';
           msg.text = sys;
+        } else if (el.querySelector('[data-testid="call-log-system-message"]')) {
+          msg.text = waCallText(el);
         } else if (el.querySelector(WA_MEDIA) || !msg.text) {
           report({ status: 'Скачиваю файл...', messages: messages.length, files: mediaFiles.length });
           const r = await waFetchMedia(el, !!msg.text);

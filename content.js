@@ -1082,6 +1082,13 @@
       for (const el of fresh) {
         if (stopAsked) break;
         if (!el.isConnected) break; // страница сдвинулась: список строим заново, ничего не пропуская
+        // WhatsApp рисует только видимые сообщения, остальные - пустые заготовки той же высоты.
+        // Пустую сначала показать и дождаться, пока дорисуется, иначе она уйдёт как пустая и пропадёт.
+        if (!el.querySelector('[data-testid="msg-container"]') && !textOf(el).trim()) {
+          el.scrollIntoView({ block: 'center' });
+          for (let k = 0; k < 14 && el.isConnected && !el.querySelector('[data-testid="msg-container"]') && !textOf(el).trim(); k++) await sleep(150);
+          if (!el.isConnected) break;
+        }
         seen.add(el.getAttribute('data-id'));
         lastId = el.getAttribute('data-id');
         trail.push(lastId);
